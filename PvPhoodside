@@ -1,4 +1,4 @@
--- Smooth lock + ESP + Infinite stamina (WindUI)
+-- Smooth lock + Silent aim + Wall check + Head hitbox + ESP + Infinite stamina (WindUI)
 -- Load WindUI (latest release loader from the official WindUI docs)
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 print("[hub] WindUI loaded")
@@ -7,17 +7,31 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
+local mouse = lp:GetMouse()
 
 ----------------------------------------------------------------
 -- Runtime settings (the UI below edits these live)
 ----------------------------------------------------------------
 local S = {
     Smoothness = 0.15,       -- 0.01 slow and soft .. 1 instant snap
-    FOV = 200,               -- pixels from screen center
+    FOV = 200,               -- radius in pixels from screen center (circumradius of the 10-gon)
+    FovVisible = true,
     TargetPart = "Head",
     TeamCheck = true,
+    WallCheck = true,        -- do not pick targets that are behind walls
+    IgnoreVehicles = true,   -- vehicles do not count as walls
     Key = Enum.KeyCode.E,    -- PC hotkey
+    Hitbox = false,
+    HitboxSize = 6,          -- studs
+    HitboxTransparency = 0.6,
 }
+
+local SIDES = 10             -- FOV shape: 10-sided polygon
+
+-- Vehicle detection is a heuristic (see modelIsVehicle). Edit these if the
+-- game's cars are not detected.
+local VEHICLE_NAMES = { "vehicle", "truck", "jeep", "sedan", "taxi" }
+local MAX_VEHICLE_SIZE = 80  -- models bigger than this (studs, diagonal) are never treated as a vehicle
 
 ----------------------------------------------------------------
 -- Clean up a previous run so re-executing does not stack
@@ -26,16 +40,169 @@ if getgenv().LockConn then getgenv().LockConn:Disconnect() end
 if getgenv().LockKeyConn then getgenv().LockKeyConn:Disconnect() end
 if getgenv().LockWindow then pcall(function() getgenv().LockWindow:Destroy() end) end
 getgenv().Lock = false
+getgenv().Silent = false
+getgenv().SilentTarget = nil
 if getgenv().EspCleanup then pcall(getgenv().EspCleanup) end
+if getgenv().FovCleanup then pcall(getgenv().FovCleanup) end
+if getgenv().HitboxCleanup then pcall(getgenv().HitboxCleanup) end
 getgenv().InfStamina = false
+
+----------------------------------------------------------------
+-- FOV shape: green 10-sided polygon (instance based, no Drawing API)
+-- The lock zone is the polygon itself, so what you see is what locks.
+----------------------------------------------------------------
+local fovGui = Instance.new("ScreenGui")
+fovGui.Name = "FovGui"
+fovGui.IgnoreGuiInset = true -- so pixel positions match Camera.ViewportSize
+fovGui.ResetOnSpawn = false
+fovGui.DisplayOrder = 999
+fovGui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+
+local FOV_COLOR = Color3.fromRGB(0, 255, 0)
+local FOV_THICKNESS = 2
+local fovLines = {}
+for i = 1, SIDES do
+    local f = Instance.new("Frame")
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.BackgroundColor3 = FOV_COLOR
+    f.BorderSizePixel = 0
+    f.Parent = fovGui
+    fovLines[i] = f
+end
+
+local lastViewport = Vector2.zero
+
+local function layoutFov()
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local vp = cam.ViewportSize
+    lastViewport = vp
+    fovGui.Enabled = S.FovVisible
+    local c = vp / 2
+    local r = S.FOV
+    for i = 1, SIDES do
+        local a1 = (i - 1) * 2 * math.pi / SIDES - math.pi / 2 -- first vertex points straight up
+        local a2 = i * 2 * math.pi / SIDES - math.pi / 2
+        local p1 = c + Vector2.new(math.cos(a1), math.sin(a1)) * r
+        local p2 = c + Vector2.new(math.cos(a2), math.sin(a2)) * r
+        local mid = (p1 + p2) / 2
+        local d = p2 - p1
+        local f = fovLines[i]
+        f.Size = UDim2.fromOffset(d.Magnitude + FOV_THICKNESS, FOV_THICKNESS)
+        f.Position = UDim2.fromOffset(mid.X, mid.Y)
+        f.Rotation = math.deg(math.atan2(d.Y, d.X))
+    end
+end
+
+getgenv().FovCleanup = function()
+    fovGui:Destroy()
+end
+
+-- point-in-polygon test for a regular polygon centered on the screen center
+local FOV_NORMALS = {}
+for i = 1, SIDES do
+    local phi = (i - 0.5) * 2 * math.pi / SIDES - math.pi / 2 -- direction of edge i's midpoint
+    FOV_NORMALS[i] = Vector2.new(math.cos(phi), math.sin(phi))
+end
+local FOV_APOTHEM_K = math.cos(math.pi / SIDES)
+
+local function inFov(dx, dy)
+    local off = Vector2.new(dx, dy)
+    local limit = S.FOV * FOV_APOTHEM_K
+    for i = 1, SIDES do
+        if off:Dot(FOV_NORMALS[i]) > limit then
+            return false
+        end
+    end
+    return true
+end
+
+----------------------------------------------------------------
+-- Wall check (vehicles are see-through)
+----------------------------------------------------------------
+local vehicleCache = setmetatable({}, { __mode = "k" })
+
+local function modelIsVehicle(model)
+    local cached = vehicleCache[model]
+    if cached ~= nil then
+        return cached
+    end
+    local result = false
+    if model:FindFirstChildWhichIsA("VehicleSeat", true) then
+        result = true
+    else
+        local n = model.Name:lower()
+        for _, key in ipairs(VEHICLE_NAMES) do
+            if n:find(key, 1, true) then
+                result = true
+                break
+            end
+        end
+        if not result and n:find("%f[%a]car%f[%A]") then -- "car" as a whole word only
+            result = true
+        end
+    end
+    if result then
+        local ok, size = pcall(model.GetExtentsSize, model)
+        if not ok or size.Magnitude > MAX_VEHICLE_SIZE then
+            result = false -- a whole map / huge model is not a car
+        end
+    end
+    vehicleCache[model] = result
+    return result
+end
+
+local function vehicleModelOf(part)
+    local m = part:FindFirstAncestorOfClass("Model")
+    while m do
+        if modelIsVehicle(m) then
+            return m
+        end
+        m = m:FindFirstAncestorOfClass("Model")
+    end
+    return nil
+end
+
+-- true when nothing solid sits between the camera and the part
+local function isVisible(cam, part, baseIgnore)
+    local origin = cam.CFrame.Position
+    local ignore = table.clone(baseIgnore) -- every player character is ignored
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    params.RespectCanCollide = true -- non-collidable parts never block
+
+    for _ = 1, 8 do
+        params.FilterDescendantsInstances = ignore
+        local result = workspace:Raycast(origin, part.Position - origin, params)
+        if not result then
+            return true
+        end
+        if S.IgnoreVehicles then
+            local car = vehicleModelOf(result.Instance)
+            if car then
+                table.insert(ignore, car) -- skip the whole vehicle and keep tracing
+                continue
+            end
+        end
+        return false
+    end
+    return false
+end
 
 ----------------------------------------------------------------
 -- Target selection
 ----------------------------------------------------------------
 local function getTarget()
     local cam = workspace.CurrentCamera
-    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
-    local best, bestDist
+    if not cam then
+        return nil
+    end
+    local vp = cam.ViewportSize
+    local cx, cy = vp.X / 2, vp.Y / 2
+    local cands = {}
 
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= lp then
@@ -47,9 +214,9 @@ local function getTarget()
                 if hum and hum.Health > 0 and part then
                     local pos, onScreen = cam:WorldToViewportPoint(part.Position)
                     if onScreen then
-                        local d = (Vector2.new(pos.X, pos.Y) - center).Magnitude
-                        if d <= S.FOV and (not bestDist or d < bestDist) then
-                            best, bestDist = part, d
+                        local dx, dy = pos.X - cx, pos.Y - cy
+                        if inFov(dx, dy) then
+                            table.insert(cands, { part = part, d = math.sqrt(dx * dx + dy * dy) })
                         end
                     end
                 end
@@ -57,23 +224,202 @@ local function getTarget()
         end
     end
 
-    return best
+    if #cands == 0 then
+        return nil
+    end
+    table.sort(cands, function(a, b)
+        return a.d < b.d
+    end)
+    if not S.WallCheck then
+        return cands[1].part
+    end
+
+    local ignore = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character then
+            table.insert(ignore, plr.Character)
+        end
+    end
+    for _, c in ipairs(cands) do
+        if isVisible(cam, c.part, ignore) then
+            return c.part
+        end
+    end
+    return nil
 end
 
 ----------------------------------------------------------------
--- Lock loop
+-- Main loop: camera lock + silent aim target cache + FOV layout
 ----------------------------------------------------------------
 getgenv().LockConn = RunService.RenderStepped:Connect(function()
-    if not getgenv().Lock then
+    local cam = workspace.CurrentCamera
+    if cam and cam.ViewportSize ~= lastViewport then
+        layoutFov()
+    end
+
+    local wantLock = getgenv().Lock
+    local wantSilent = getgenv().Silent
+    if not (wantLock or wantSilent) then
+        getgenv().SilentTarget = nil
         return
     end
+
     local part = getTarget()
-    if part then
-        local cam = workspace.CurrentCamera
+    getgenv().SilentTarget = wantSilent and part or nil
+
+    if wantLock and part and cam then
         local goal = CFrame.lookAt(cam.CFrame.Position, part.Position)
         cam.CFrame = cam.CFrame:Lerp(goal, S.Smoothness)
     end
 end)
+
+----------------------------------------------------------------
+-- Silent aim: the camera stays put, shots get redirected to the target.
+-- Redirects workspace:Raycast / FindPartOnRay* and Mouse.Hit / Target / UnitRay.
+-- Needs hookmetamethod, newcclosure, getnamecallmethod, checkcaller.
+-- The hook is installed once per session (it reads getgenv().SilentTarget),
+-- so if you edit the hook code itself, rejoin before running again.
+----------------------------------------------------------------
+local function silentReady()
+    return (hookmetamethod and newcclosure and getnamecallmethod and checkcaller) and true or false
+end
+
+if silentReady() and not getgenv().SilentHooked then
+    getgenv().SilentHooked = true
+    local ok, err = pcall(function()
+        local MIN_RAY = 50   -- ignore short rays (ground checks, interactions)
+        local NEAR_DIST = 30 -- only rays that start near the camera / your character
+        local FIND_METHODS = {
+            FindPartOnRay = true,
+            FindPartOnRayWithIgnoreList = true,
+            FindPartOnRayWithWhitelist = true,
+        }
+
+        local function nearPlayer(origin)
+            local cam = workspace.CurrentCamera
+            return cam ~= nil and (origin - cam.CFrame.Position).Magnitude <= NEAR_DIST
+        end
+
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local method = getnamecallmethod() -- read first, before anything else touches the context
+            if self == workspace and getgenv().Silent and (method == "Raycast" or FIND_METHODS[method]) and not checkcaller() then
+                local target = getgenv().SilentTarget
+                if target and target.Parent then
+                    local args = table.pack(...)
+                    local redirected = false
+
+                    if method == "Raycast" then
+                        local origin, dir = args[1], args[2]
+                        if typeof(origin) == "Vector3" and typeof(dir) == "Vector3"
+                            and dir.Magnitude >= MIN_RAY and nearPlayer(origin) then
+                            args[2] = (target.Position - origin).Unit * dir.Magnitude
+                            redirected = true
+                        end
+                    else
+                        local ray = args[1]
+                        if typeof(ray) == "Ray" and ray.Direction.Magnitude >= MIN_RAY and nearPlayer(ray.Origin) then
+                            args[1] = Ray.new(ray.Origin, (target.Position - ray.Origin).Unit * ray.Direction.Magnitude)
+                            redirected = true
+                        end
+                    end
+
+                    if redirected then
+                        if setnamecallmethod then
+                            setnamecallmethod(method)
+                        end
+                        return oldNamecall(self, table.unpack(args, 1, args.n))
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end))
+
+        local oldIndex
+        oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
+            if self == mouse and getgenv().Silent and not checkcaller() then
+                local target = getgenv().SilentTarget
+                if target and target.Parent then
+                    if key == "Hit" then
+                        return CFrame.new(target.Position)
+                    elseif key == "Target" then
+                        return target
+                    elseif key == "UnitRay" then
+                        local cam = workspace.CurrentCamera
+                        local from = cam.CFrame.Position
+                        return Ray.new(from, (target.Position - from).Unit)
+                    end
+                end
+            end
+            return oldIndex(self, key)
+        end))
+    end)
+    if not ok then
+        warn("[silent] hook install failed:", err)
+    end
+end
+
+----------------------------------------------------------------
+-- Head hitbox expander (client side)
+----------------------------------------------------------------
+local hbOrig = setmetatable({}, { __mode = "k" }) -- [part] = original properties
+
+local function restoreHitbox(part)
+    local o = hbOrig[part]
+    if not o then
+        return
+    end
+    hbOrig[part] = nil
+    if part.Parent then
+        part.Size = o.Size
+        part.Transparency = o.Transparency
+        part.CanCollide = o.CanCollide
+        part.Massless = o.Massless
+    end
+end
+
+local function updateHitboxes()
+    if not S.Hitbox and next(hbOrig) == nil then
+        return
+    end
+    local size = Vector3.new(S.HitboxSize, S.HitboxSize, S.HitboxSize)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp then
+            local char = plr.Character
+            local head = char and char:FindFirstChild("Head")
+            if head and head:IsA("BasePart") then
+                local sameTeam = S.TeamCheck and lp.Team ~= nil and plr.Team == lp.Team
+                if S.Hitbox and not sameTeam then
+                    if not hbOrig[head] then
+                        hbOrig[head] = {
+                            Size = head.Size,
+                            Transparency = head.Transparency,
+                            CanCollide = head.CanCollide,
+                            Massless = head.Massless,
+                        }
+                    end
+                    if head.Size ~= size then
+                        head.Size = size
+                    end
+                    head.Transparency = S.HitboxTransparency
+                    head.CanCollide = false
+                    head.Massless = true
+                else
+                    restoreHitbox(head)
+                end
+            end
+        end
+    end
+end
+
+local hitboxConn = RunService.Heartbeat:Connect(updateHitboxes)
+getgenv().HitboxCleanup = function()
+    hitboxConn:Disconnect()
+    S.Hitbox = false
+    for part in pairs(hbOrig) do
+        restoreHitbox(part)
+    end
+end
 
 ----------------------------------------------------------------
 -- ESP: green 3D box + health bar on the left + small name on the head
@@ -380,9 +726,55 @@ local Tab = Window:Tab({
 local lockToggle
 lockToggle = Tab:Toggle({
     Title = "Smooth Lock",
+    Desc = "turns the camera toward the target",
     Value = false,
     Callback = function(state)
         getgenv().Lock = state
+    end,
+})
+
+local silentToggle
+silentToggle = Tab:Toggle({
+    Title = "Silent Aim",
+    Desc = "shots follow the target, camera does not turn",
+    Value = false,
+    Callback = function(state)
+        if state and not silentReady() then
+            warn("[silent] this executor lacks hookmetamethod / newcclosure / getnamecallmethod / checkcaller")
+            pcall(function()
+                WindUI:Notify({
+                    Title = "Silent Aim",
+                    Content = "Executor does not support the required functions.",
+                    Duration = 5,
+                })
+            end)
+            pcall(function()
+                silentToggle:Set(false)
+            end)
+            return
+        end
+        getgenv().Silent = state
+        if not state then
+            getgenv().SilentTarget = nil
+        end
+    end,
+})
+
+Tab:Toggle({
+    Title = "Wall Check",
+    Desc = "do not lock targets behind walls",
+    Value = true,
+    Callback = function(state)
+        S.WallCheck = state
+    end,
+})
+
+Tab:Toggle({
+    Title = "Ignore Vehicles",
+    Desc = "vehicles do not count as walls",
+    Value = true,
+    Callback = function(state)
+        S.IgnoreVehicles = state
     end,
 })
 
@@ -403,6 +795,17 @@ Tab:Slider({
     Step = 10,
     Callback = function(value)
         S.FOV = value
+        layoutFov()
+    end,
+})
+
+Tab:Toggle({
+    Title = "Show FOV",
+    Desc = "green 10-sided shape",
+    Value = true,
+    Callback = function(state)
+        S.FovVisible = state
+        layoutFov()
     end,
 })
 
@@ -437,6 +840,43 @@ Tab:Keybind({
         if ok and key then
             S.Key = key
         end
+    end,
+})
+
+----------------------------------------------------------------
+-- Hitbox tab
+----------------------------------------------------------------
+local HitboxTab = Window:Tab({
+    Title = "Hitbox",
+    Icon = "box",
+})
+
+HitboxTab:Toggle({
+    Title = "Head Hitbox",
+    Desc = "enlarge enemy heads (client side)",
+    Value = false,
+    Callback = function(state)
+        S.Hitbox = state
+    end,
+})
+
+HitboxTab:Slider({
+    Title = "Head Size",
+    Desc = "studs",
+    Value = { Min = 2, Max = 30, Default = 6 },
+    Step = 1,
+    Callback = function(value)
+        S.HitboxSize = value
+    end,
+})
+
+HitboxTab:Slider({
+    Title = "Head Transparency",
+    Desc = "0 = solid, 100 = invisible",
+    Value = { Min = 0, Max = 100, Default = 60 },
+    Step = 5,
+    Callback = function(value)
+        S.HitboxTransparency = value / 100
     end,
 })
 
@@ -490,3 +930,6 @@ getgenv().LockKeyConn = UserInputService.InputBegan:Connect(function(input, proc
         end)
     end
 end)
+
+layoutFov()
+print("[hub] ready")
