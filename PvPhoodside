@@ -13,7 +13,7 @@ local mouse = lp:GetMouse()
 -- Runtime settings (the UI below edits these live)
 ----------------------------------------------------------------
 local S = {
-    Smoothness = 0.15,       -- 0.01 slow and soft .. 1 instant snap
+    Smoothness = 0.60,       -- 0.01 slow and soft .. 1 instant snap (60 on the slider)
     FOV = 200,               -- radius in pixels from screen center (circumradius of the 10-gon)
     FovVisible = true,
     TargetPart = "Head",
@@ -44,8 +44,10 @@ getgenv().Silent = false
 getgenv().SilentTarget = nil
 if getgenv().EspCleanup then pcall(getgenv().EspCleanup) end
 if getgenv().FovCleanup then pcall(getgenv().FovCleanup) end
+if getgenv().TracerCleanup then pcall(getgenv().TracerCleanup) end
 if getgenv().HitboxCleanup then pcall(getgenv().HitboxCleanup) end
 getgenv().InfStamina = false
+getgenv().DeepStamina = false
 
 ----------------------------------------------------------------
 -- FOV shape: green 10-sided polygon (instance based, no Drawing API)
@@ -59,7 +61,7 @@ fovGui.DisplayOrder = 999
 fovGui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 
 local FOV_COLOR = Color3.fromRGB(0, 255, 0)
-local FOV_THICKNESS = 2
+local FOV_THICKNESS = 1
 local fovLines = {}
 for i = 1, SIDES do
     local f = Instance.new("Frame")
@@ -68,6 +70,45 @@ for i = 1, SIDES do
     f.BorderSizePixel = 0
     f.Parent = fovGui
     fovLines[i] = f
+end
+
+-- Silent aim tracer: one line from the screen center to the current target.
+-- Only visible while Silent Aim is on and a target exists.
+local TRACER_COLOR = Color3.fromRGB(0, 255, 0)
+local TRACER_THICKNESS = 1
+
+local tracerGui = Instance.new("ScreenGui")
+tracerGui.Name = "TracerGui"
+tracerGui.IgnoreGuiInset = true
+tracerGui.ResetOnSpawn = false
+tracerGui.DisplayOrder = 998
+tracerGui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+
+local tracer = Instance.new("Frame")
+tracer.AnchorPoint = Vector2.new(0.5, 0.5)
+tracer.BackgroundColor3 = TRACER_COLOR
+tracer.BorderSizePixel = 0
+tracer.Visible = false
+tracer.Parent = tracerGui
+
+getgenv().TracerCleanup = function()
+    tracerGui:Destroy()
+end
+
+local function updateTracer(cam, part)
+    local pos, onScreen = cam:WorldToViewportPoint(part.Position)
+    if not onScreen then
+        tracer.Visible = false
+        return
+    end
+    local from = cam.ViewportSize / 2
+    local to = Vector2.new(pos.X, pos.Y)
+    local d = to - from
+    local mid = (from + to) / 2
+    tracer.Size = UDim2.fromOffset(d.Magnitude, TRACER_THICKNESS)
+    tracer.Position = UDim2.fromOffset(mid.X, mid.Y)
+    tracer.Rotation = math.deg(math.atan2(d.Y, d.X))
+    tracer.Visible = true
 end
 
 local lastViewport = Vector2.zero
@@ -261,11 +302,19 @@ getgenv().LockConn = RunService.RenderStepped:Connect(function()
     local wantSilent = getgenv().Silent
     if not (wantLock or wantSilent) then
         getgenv().SilentTarget = nil
+        tracer.Visible = false
         return
     end
 
     local part = getTarget()
     getgenv().SilentTarget = wantSilent and part or nil
+
+    -- tracer: only while Silent Aim is on and a target exists
+    if wantSilent and part and cam then
+        updateTracer(cam, part)
+    else
+        tracer.Visible = false
+    end
 
     if wantLock and part and cam then
         local goal = CFrame.lookAt(cam.CFrame.Position, part.Position)
@@ -472,7 +521,7 @@ local function buildEsp(plr, char)
     local box = Instance.new("SelectionBox")
     box.Adornee = char
     box.Color3 = EspS.BoxColor
-    box.LineThickness = 0.03
+    box.LineThickness = 0.08
     box.SurfaceTransparency = 1
     box.Parent = folder
 
@@ -606,12 +655,13 @@ local function isStaminaName(name)
     return false
 end
 
+-- scans your player (incl. PlayerGui / backpack) and your character.
+-- lp.Character can be nil while respawning, so nil roots are skipped.
 local function forEachCandidate(fn)
-    local pg = lp:FindFirstChild("PlayerGui")
     for _, root in ipairs({ lp, lp.Character }) do
-        fn(root)
-        for _, d in ipairs(root:GetDescendants()) do
-            if not (pg and d:IsDescendantOf(pg)) then
+        if root then
+            fn(root)
+            for _, d in ipairs(root:GetDescendants()) do
                 fn(d)
             end
         end
@@ -641,6 +691,46 @@ local function refill(inst)
     end
 end
 
+-- Deep mode: some games keep stamina in a plain Lua table inside a LocalScript
+-- (e.g. data.Stamina = 100). Those are invisible to the Instance scan above.
+-- This walks getgc(true) for small tables with a stamina-named numeric field.
+-- It is heavy, so it is opt-in and runs about once a second. Needs getgc.
+local peakGc = setmetatable({}, { __mode = "k" })
+
+local function gcStamina(apply)
+    if not getgc then
+        return 0
+    end
+    local found = 0
+    for _, t in ipairs(getgc(true)) do
+        if type(t) == "table" and t ~= S and t ~= peakGc and t ~= getgenv() then
+            local seen = 0
+            for k, v in pairs(t) do
+                seen += 1
+                if seen > 200 then
+                    break
+                end
+                if type(k) == "string" and type(v) == "number" and isStaminaName(k) then
+                    found += 1
+                    peakGc[t] = peakGc[t] or {}
+                    local p = math.max(peakGc[t][k] or 0, v)
+                    peakGc[t][k] = p
+                    if apply then
+                        if v < p then
+                            pcall(function()
+                                t[k] = p
+                            end)
+                        end
+                    else
+                        print("[stamina] gc table field:", k, v)
+                    end
+                end
+            end
+        end
+    end
+    return found
+end
+
 local function printCandidates()
     local found = 0
     forEachCandidate(function(inst)
@@ -668,8 +758,13 @@ local function setInfStamina(on)
     local token = (getgenv().StaminaToken or 0) + 1
     getgenv().StaminaToken = token
     task.spawn(function()
+        local cycle = 0
         while getgenv().InfStamina and getgenv().StaminaToken == token do
             pcall(forEachCandidate, refill)
+            cycle += 1
+            if getgenv().DeepStamina and cycle % 5 == 0 then
+                pcall(gcStamina, true)
+            end
             task.wait(0.2)
         end
     end)
@@ -708,7 +803,7 @@ local Window = WindUI:CreateWindow({
     KeySystem = {
         Key = { "ABANG-HUM-49" },
         Note = "I LOVE YOU",
-        URL = "https://discord.gg/unfilteredx",
+        URL = "tiktokABANGHUB",
         SaveKey = false, -- set to true to remember the key after the first time
     },
 })
@@ -781,7 +876,7 @@ Tab:Toggle({
 Tab:Slider({
     Title = "Smoothness",
     Desc = "lower = softer, higher = faster",
-    Value = { Min = 1, Max = 100, Default = 15 },
+    Value = { Min = 1, Max = 100, Default = 60 },
     Step = 1,
     Callback = function(value)
         S.Smoothness = value / 100
@@ -910,9 +1005,35 @@ MiscTab:Toggle({
     end,
 })
 
+MiscTab:Toggle({
+    Title = "Deep Stamina (getgc)",
+    Desc = "also patch stamina stored in script tables (heavy, needs getgc)",
+    Value = false,
+    Callback = function(state)
+        if state and not getgc then
+            warn("[stamina] this executor has no getgc")
+            pcall(function()
+                WindUI:Notify({
+                    Title = "Deep Stamina",
+                    Content = "Executor does not support getgc.",
+                    Duration = 5,
+                })
+            end)
+            return
+        end
+        getgenv().DeepStamina = state
+    end,
+})
+
 MiscTab:Button({
     Title = "Print stamina candidates",
-    Callback = printCandidates,
+    Callback = function()
+        printCandidates()
+        if getgc then
+            local n = gcStamina(false)
+            print("[stamina] gc table hits:", n)
+        end
+    end,
 })
 
 ----------------------------------------------------------------
