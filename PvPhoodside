@@ -1,0 +1,492 @@
+-- Smooth lock + ESP + Infinite stamina (WindUI)
+-- Load WindUI (latest release loader from the official WindUI docs)
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+print("[hub] WindUI loaded")
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+
+----------------------------------------------------------------
+-- Runtime settings (the UI below edits these live)
+----------------------------------------------------------------
+local S = {
+    Smoothness = 0.15,       -- 0.01 slow and soft .. 1 instant snap
+    FOV = 200,               -- pixels from screen center
+    TargetPart = "Head",
+    TeamCheck = true,
+    Key = Enum.KeyCode.E,    -- PC hotkey
+}
+
+----------------------------------------------------------------
+-- Clean up a previous run so re-executing does not stack
+----------------------------------------------------------------
+if getgenv().LockConn then getgenv().LockConn:Disconnect() end
+if getgenv().LockKeyConn then getgenv().LockKeyConn:Disconnect() end
+if getgenv().LockWindow then pcall(function() getgenv().LockWindow:Destroy() end) end
+getgenv().Lock = false
+if getgenv().EspCleanup then pcall(getgenv().EspCleanup) end
+getgenv().InfStamina = false
+
+----------------------------------------------------------------
+-- Target selection
+----------------------------------------------------------------
+local function getTarget()
+    local cam = workspace.CurrentCamera
+    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local best, bestDist
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp then
+            local sameTeam = S.TeamCheck and lp.Team ~= nil and plr.Team == lp.Team
+            if not sameTeam then
+                local char = plr.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local part = char and char:FindFirstChild(S.TargetPart)
+                if hum and hum.Health > 0 and part then
+                    local pos, onScreen = cam:WorldToViewportPoint(part.Position)
+                    if onScreen then
+                        local d = (Vector2.new(pos.X, pos.Y) - center).Magnitude
+                        if d <= S.FOV and (not bestDist or d < bestDist) then
+                            best, bestDist = part, d
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+----------------------------------------------------------------
+-- Lock loop
+----------------------------------------------------------------
+getgenv().LockConn = RunService.RenderStepped:Connect(function()
+    if not getgenv().Lock then
+        return
+    end
+    local part = getTarget()
+    if part then
+        local cam = workspace.CurrentCamera
+        local goal = CFrame.lookAt(cam.CFrame.Position, part.Position)
+        cam.CFrame = cam.CFrame:Lerp(goal, S.Smoothness)
+    end
+end)
+
+----------------------------------------------------------------
+-- ESP: green 3D box + health bar on the left + small name on the head
+-- (instance based, no Drawing API needed)
+----------------------------------------------------------------
+local EspS = {
+    Enabled = false,
+    BoxColor = Color3.fromRGB(0, 255, 0),
+}
+
+local espRoot = Instance.new("Folder")
+espRoot.Name = "EspRoot"
+espRoot.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+
+local espObjects = {} -- [player] = { folder = Folder, conns = {} }
+local charConns = {}  -- [player] = CharacterAdded connection
+local globalConns = {}
+
+local function removeEsp(plr)
+    local obj = espObjects[plr]
+    if not obj then
+        return
+    end
+    espObjects[plr] = nil
+    for _, c in ipairs(obj.conns) do
+        c:Disconnect()
+    end
+    obj.folder:Destroy()
+end
+
+local function buildEsp(plr, char)
+    local hum = char:WaitForChild("Humanoid", 5)
+    local root = char:WaitForChild("HumanoidRootPart", 5)
+    local head = char:WaitForChild("Head", 5)
+    if not (hum and root and head) then
+        return
+    end
+    if not EspS.Enabled or not char.Parent then
+        return
+    end
+    removeEsp(plr)
+
+    local folder = Instance.new("Folder")
+    folder.Name = plr.Name
+    folder.Parent = espRoot
+    local conns = {}
+    espObjects[plr] = { folder = folder, conns = conns }
+
+    -- 3D box (wireframe around the whole character)
+    local box = Instance.new("SelectionBox")
+    box.Adornee = char
+    box.Color3 = EspS.BoxColor
+    box.LineThickness = 0.03
+    box.SurfaceTransparency = 1
+    box.Parent = folder
+
+    -- health bar, sits to the left of the box (offset is camera-relative)
+    local bbCF, bbSize = char:GetBoundingBox()
+    local xOff = -(math.max(bbSize.X, bbSize.Z) / 2 + 0.6)
+    local yOff = bbCF.Position.Y - root.Position.Y
+
+    local bar = Instance.new("BillboardGui")
+    bar.Adornee = root
+    bar.AlwaysOnTop = true
+    bar.LightInfluence = 0
+    bar.Size = UDim2.fromScale(0.35, bbSize.Y) -- scale = studs
+    bar.StudsOffset = Vector3.new(xOff, yOff, 0)
+    bar.Parent = folder
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.fromScale(1, 1)
+    bg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    bg.BackgroundTransparency = 0.3
+    bg.BorderSizePixel = 0
+    bg.Parent = bar
+
+    local fill = Instance.new("Frame")
+    fill.AnchorPoint = Vector2.new(0, 1)
+    fill.Position = UDim2.fromScale(0, 1)
+    fill.Size = UDim2.fromScale(1, 1)
+    fill.BorderSizePixel = 0
+    fill.Parent = bg
+
+    local function updateHealth()
+        local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+        fill.Size = UDim2.fromScale(1, pct)
+        fill.BackgroundColor3 = Color3.fromHSV(pct * 0.33, 1, 1) -- green to red
+    end
+    updateHealth()
+    table.insert(conns, hum.HealthChanged:Connect(updateHealth))
+    table.insert(conns, hum.Died:Connect(function()
+        removeEsp(plr)
+    end))
+
+    -- small name above the head
+    local tag = Instance.new("BillboardGui")
+    tag.Adornee = head
+    tag.AlwaysOnTop = true
+    tag.LightInfluence = 0
+    tag.Size = UDim2.fromOffset(120, 14)
+    tag.StudsOffset = Vector3.new(0, 1.6, 0)
+    tag.Parent = folder
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.fromScale(1, 1)
+    label.BackgroundTransparency = 1
+    label.Text = plr.DisplayName
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.TextStrokeTransparency = 0.3
+    label.TextSize = 11
+    label.Font = Enum.Font.GothamMedium
+    label.Parent = tag
+end
+
+local function hookPlayer(plr)
+    if plr == lp or charConns[plr] then
+        return
+    end
+    charConns[plr] = plr.CharacterAdded:Connect(function(char)
+        if EspS.Enabled then
+            task.spawn(buildEsp, plr, char)
+        end
+    end)
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+    hookPlayer(plr)
+end
+table.insert(globalConns, Players.PlayerAdded:Connect(hookPlayer))
+table.insert(globalConns, Players.PlayerRemoving:Connect(function(plr)
+    removeEsp(plr)
+    if charConns[plr] then
+        charConns[plr]:Disconnect()
+        charConns[plr] = nil
+    end
+end))
+
+local function setEsp(on)
+    EspS.Enabled = on
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp then
+            if on and plr.Character then
+                task.spawn(buildEsp, plr, plr.Character)
+            else
+                removeEsp(plr)
+            end
+        end
+    end
+end
+
+getgenv().EspCleanup = function()
+    EspS.Enabled = false
+    for plr in pairs(espObjects) do
+        removeEsp(plr)
+    end
+    for _, c in pairs(charConns) do
+        c:Disconnect()
+    end
+    for _, c in ipairs(globalConns) do
+        c:Disconnect()
+    end
+    espRoot:Destroy()
+end
+
+----------------------------------------------------------------
+-- Infinite stamina (client side)
+-- Finds number values / attributes on your player and character whose
+-- name contains one of STAMINA_KEYS, and keeps them at the highest value
+-- they have reached. Only works if the game keeps stamina on the client
+-- in a value or attribute. Use the "Print stamina candidates" button to see.
+----------------------------------------------------------------
+local STAMINA_KEYS = { "stamina", "energy" }
+
+local function isStaminaName(name)
+    name = name:lower()
+    if name:find("max", 1, true) or name:find("regen", 1, true) or name:find("drain", 1, true) then
+        return false
+    end
+    for _, key in ipairs(STAMINA_KEYS) do
+        if name:find(key, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function forEachCandidate(fn)
+    local pg = lp:FindFirstChild("PlayerGui")
+    for _, root in ipairs({ lp, lp.Character }) do
+        fn(root)
+        for _, d in ipairs(root:GetDescendants()) do
+            if not (pg and d:IsDescendantOf(pg)) then
+                fn(d)
+            end
+        end
+    end
+end
+
+local peakVal = setmetatable({}, { __mode = "k" })
+local peakAttr = setmetatable({}, { __mode = "k" })
+
+local function refill(inst)
+    if (inst:IsA("NumberValue") or inst:IsA("IntValue")) and isStaminaName(inst.Name) then
+        local p = math.max(peakVal[inst] or 0, inst.Value)
+        peakVal[inst] = p
+        if inst.Value < p then
+            inst.Value = p
+        end
+    end
+    for name, val in pairs(inst:GetAttributes()) do
+        if type(val) == "number" and isStaminaName(name) then
+            peakAttr[inst] = peakAttr[inst] or {}
+            local p = math.max(peakAttr[inst][name] or 0, val)
+            peakAttr[inst][name] = p
+            if val < p then
+                inst:SetAttribute(name, p)
+            end
+        end
+    end
+end
+
+local function printCandidates()
+    local found = 0
+    forEachCandidate(function(inst)
+        if (inst:IsA("NumberValue") or inst:IsA("IntValue")) and isStaminaName(inst.Name) then
+            print("[stamina] value:", inst:GetFullName(), inst.Value)
+            found += 1
+        end
+        for name, val in pairs(inst:GetAttributes()) do
+            if type(val) == "number" and isStaminaName(name) then
+                print("[stamina] attribute:", inst:GetFullName(), name, val)
+                found += 1
+            end
+        end
+    end)
+    if found == 0 then
+        print("[stamina] nothing found on your player or character")
+    end
+end
+
+local function setInfStamina(on)
+    getgenv().InfStamina = on
+    if not on then
+        return
+    end
+    local token = (getgenv().StaminaToken or 0) + 1
+    getgenv().StaminaToken = token
+    task.spawn(function()
+        while getgenv().InfStamina and getgenv().StaminaToken == token do
+            pcall(forEachCandidate, refill)
+            task.wait(0.2)
+        end
+    end)
+end
+
+----------------------------------------------------------------
+-- Window (your config)
+----------------------------------------------------------------
+local Window = WindUI:CreateWindow({
+    Title = "ABANG HUM56",
+    Icon = "door-open", -- lucide icon
+    Author = "by AB HUM56",
+    Folder = "ABANG HUM56",
+
+    Size = UDim2.fromOffset(580, 460),
+    MinSize = Vector2.new(560, 350),
+    MaxSize = Vector2.new(850, 560),
+    ToggleKey = Enum.KeyCode.LeftShift,
+    Transparent = true,
+    Theme = "Dark",
+    Resizable = true,
+    SideBarWidth = 200,
+    BackgroundImageTransparency = 0.42,
+    HideSearchBar = true,
+    ScrollBarEnabled = false,
+
+    User = {
+        Enabled = true,
+        Anonymous = true,
+        Callback = function()
+            print("clicked")
+        end,
+    },
+
+    -- remove this whole block if you don't want the key system
+    KeySystem = {
+        Key = { "ABANG-HUM-56" },
+        Note = "I LOVE YOU",
+        URL = "https://discord.gg/unfilteredx",
+        SaveKey = false, -- set to true to remember the key after the first time
+    },
+})
+getgenv().LockWindow = Window
+print("[hub] window created")
+
+----------------------------------------------------------------
+-- Aim tab
+----------------------------------------------------------------
+local Tab = Window:Tab({
+    Title = "Aim",
+    Icon = "crosshair",
+})
+
+local lockToggle
+lockToggle = Tab:Toggle({
+    Title = "Smooth Lock",
+    Value = false,
+    Callback = function(state)
+        getgenv().Lock = state
+    end,
+})
+
+Tab:Slider({
+    Title = "Smoothness",
+    Desc = "lower = softer, higher = faster",
+    Value = { Min = 1, Max = 100, Default = 15 },
+    Step = 1,
+    Callback = function(value)
+        S.Smoothness = value / 100
+    end,
+})
+
+Tab:Slider({
+    Title = "FOV",
+    Desc = "lock radius in pixels from screen center",
+    Value = { Min = 50, Max = 600, Default = 200 },
+    Step = 10,
+    Callback = function(value)
+        S.FOV = value
+    end,
+})
+
+Tab:Toggle({
+    Title = "Team Check",
+    Value = true,
+    Callback = function(state)
+        S.TeamCheck = state
+    end,
+})
+
+Tab:Dropdown({
+    Title = "Target Part",
+    Values = { "Head", "UpperTorso", "Torso", "HumanoidRootPart" },
+    Value = "Head",
+    Callback = function(option)
+        S.TargetPart = option
+    end,
+})
+
+Tab:Keybind({
+    Title = "Lock Key",
+    Desc = "PC hotkey to toggle the lock",
+    Value = "E",
+    Callback = function(v)
+        local ok, key = pcall(function()
+            if typeof(v) == "EnumItem" then
+                return v
+            end
+            return Enum.KeyCode[v]
+        end)
+        if ok and key then
+            S.Key = key
+        end
+    end,
+})
+
+----------------------------------------------------------------
+-- Visuals + Misc tabs
+----------------------------------------------------------------
+local VisualsTab = Window:Tab({
+    Title = "Visuals",
+    Icon = "eye",
+})
+
+VisualsTab:Toggle({
+    Title = "ESP",
+    Desc = "green 3D box, health bar, name",
+    Value = false,
+    Callback = function(state)
+        setEsp(state)
+    end,
+})
+
+local MiscTab = Window:Tab({
+    Title = "Misc",
+    Icon = "settings",
+})
+
+MiscTab:Toggle({
+    Title = "Infinite Stamina",
+    Value = false,
+    Callback = function(state)
+        setInfStamina(state)
+    end,
+})
+
+MiscTab:Button({
+    Title = "Print stamina candidates",
+    Callback = printCandidates,
+})
+
+----------------------------------------------------------------
+-- Hotkey (keeps the UI toggle in sync)
+----------------------------------------------------------------
+getgenv().LockKeyConn = UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then
+        return
+    end
+    if S.Key and input.KeyCode == S.Key then
+        local on = not getgenv().Lock
+        getgenv().Lock = on
+        pcall(function()
+            lockToggle:Set(on)
+        end)
+    end
+end)
