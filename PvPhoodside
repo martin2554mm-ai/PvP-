@@ -1,4 +1,4 @@
--- Smooth lock + Silent aim + Wall check + Head hitbox + ESP + Infinite stamina (WindUI)
+-- Smooth lock + Wall check + Head hitbox + ESP + Infinite stamina (WindUI)
 -- Load WindUI (latest release loader from the official WindUI docs)
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
 print("[hub] WindUI loaded")
@@ -7,7 +7,6 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
-local mouse = lp:GetMouse()
 
 ----------------------------------------------------------------
 -- Runtime settings (the UI below edits these live)
@@ -40,12 +39,10 @@ if getgenv().LockConn then getgenv().LockConn:Disconnect() end
 if getgenv().LockKeyConn then getgenv().LockKeyConn:Disconnect() end
 if getgenv().LockWindow then pcall(function() getgenv().LockWindow:Destroy() end) end
 getgenv().Lock = false
-getgenv().Silent = false
-getgenv().SilentTarget = nil
 if getgenv().EspCleanup then pcall(getgenv().EspCleanup) end
 if getgenv().FovCleanup then pcall(getgenv().FovCleanup) end
-if getgenv().TracerCleanup then pcall(getgenv().TracerCleanup) end
 if getgenv().HitboxCleanup then pcall(getgenv().HitboxCleanup) end
+if getgenv().BoxFarmCleanup then pcall(getgenv().BoxFarmCleanup) end
 getgenv().InfStamina = false
 getgenv().DeepStamina = false
 
@@ -70,45 +67,6 @@ for i = 1, SIDES do
     f.BorderSizePixel = 0
     f.Parent = fovGui
     fovLines[i] = f
-end
-
--- Silent aim tracer: one line from the screen center to the current target.
--- Only visible while Silent Aim is on and a target exists.
-local TRACER_COLOR = Color3.fromRGB(0, 255, 0)
-local TRACER_THICKNESS = 1
-
-local tracerGui = Instance.new("ScreenGui")
-tracerGui.Name = "TracerGui"
-tracerGui.IgnoreGuiInset = true
-tracerGui.ResetOnSpawn = false
-tracerGui.DisplayOrder = 998
-tracerGui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
-
-local tracer = Instance.new("Frame")
-tracer.AnchorPoint = Vector2.new(0.5, 0.5)
-tracer.BackgroundColor3 = TRACER_COLOR
-tracer.BorderSizePixel = 0
-tracer.Visible = false
-tracer.Parent = tracerGui
-
-getgenv().TracerCleanup = function()
-    tracerGui:Destroy()
-end
-
-local function updateTracer(cam, part)
-    local pos, onScreen = cam:WorldToViewportPoint(part.Position)
-    if not onScreen then
-        tracer.Visible = false
-        return
-    end
-    local from = cam.ViewportSize / 2
-    local to = Vector2.new(pos.X, pos.Y)
-    local d = to - from
-    local mid = (from + to) / 2
-    tracer.Size = UDim2.fromOffset(d.Magnitude, TRACER_THICKNESS)
-    tracer.Position = UDim2.fromOffset(mid.X, mid.Y)
-    tracer.Rotation = math.deg(math.atan2(d.Y, d.X))
-    tracer.Visible = true
 end
 
 local lastViewport = Vector2.zero
@@ -290,7 +248,7 @@ local function getTarget()
 end
 
 ----------------------------------------------------------------
--- Main loop: camera lock + silent aim target cache + FOV layout
+-- Main loop: camera lock + FOV layout
 ----------------------------------------------------------------
 getgenv().LockConn = RunService.RenderStepped:Connect(function()
     local cam = workspace.CurrentCamera
@@ -298,115 +256,16 @@ getgenv().LockConn = RunService.RenderStepped:Connect(function()
         layoutFov()
     end
 
-    local wantLock = getgenv().Lock
-    local wantSilent = getgenv().Silent
-    if not (wantLock or wantSilent) then
-        getgenv().SilentTarget = nil
-        tracer.Visible = false
+    if not getgenv().Lock then
         return
     end
 
     local part = getTarget()
-    getgenv().SilentTarget = wantSilent and part or nil
-
-    -- tracer: only while Silent Aim is on and a target exists
-    if wantSilent and part and cam then
-        updateTracer(cam, part)
-    else
-        tracer.Visible = false
-    end
-
-    if wantLock and part and cam then
+    if part and cam then
         local goal = CFrame.lookAt(cam.CFrame.Position, part.Position)
         cam.CFrame = cam.CFrame:Lerp(goal, S.Smoothness)
     end
 end)
-
-----------------------------------------------------------------
--- Silent aim: the camera stays put, shots get redirected to the target.
--- Redirects workspace:Raycast / FindPartOnRay* and Mouse.Hit / Target / UnitRay.
--- Needs hookmetamethod, newcclosure, getnamecallmethod, checkcaller.
--- The hook is installed once per session (it reads getgenv().SilentTarget),
--- so if you edit the hook code itself, rejoin before running again.
-----------------------------------------------------------------
-local function silentReady()
-    return (hookmetamethod and newcclosure and getnamecallmethod and checkcaller) and true or false
-end
-
-if silentReady() and not getgenv().SilentHooked then
-    getgenv().SilentHooked = true
-    local ok, err = pcall(function()
-        local MIN_RAY = 50   -- ignore short rays (ground checks, interactions)
-        local NEAR_DIST = 30 -- only rays that start near the camera / your character
-        local FIND_METHODS = {
-            FindPartOnRay = true,
-            FindPartOnRayWithIgnoreList = true,
-            FindPartOnRayWithWhitelist = true,
-        }
-
-        local function nearPlayer(origin)
-            local cam = workspace.CurrentCamera
-            return cam ~= nil and (origin - cam.CFrame.Position).Magnitude <= NEAR_DIST
-        end
-
-        local oldNamecall
-        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-            local method = getnamecallmethod() -- read first, before anything else touches the context
-            if self == workspace and getgenv().Silent and (method == "Raycast" or FIND_METHODS[method]) and not checkcaller() then
-                local target = getgenv().SilentTarget
-                if target and target.Parent then
-                    local args = table.pack(...)
-                    local redirected = false
-
-                    if method == "Raycast" then
-                        local origin, dir = args[1], args[2]
-                        if typeof(origin) == "Vector3" and typeof(dir) == "Vector3"
-                            and dir.Magnitude >= MIN_RAY and nearPlayer(origin) then
-                            args[2] = (target.Position - origin).Unit * dir.Magnitude
-                            redirected = true
-                        end
-                    else
-                        local ray = args[1]
-                        if typeof(ray) == "Ray" and ray.Direction.Magnitude >= MIN_RAY and nearPlayer(ray.Origin) then
-                            args[1] = Ray.new(ray.Origin, (target.Position - ray.Origin).Unit * ray.Direction.Magnitude)
-                            redirected = true
-                        end
-                    end
-
-                    if redirected then
-                        if setnamecallmethod then
-                            setnamecallmethod(method)
-                        end
-                        return oldNamecall(self, table.unpack(args, 1, args.n))
-                    end
-                end
-            end
-            return oldNamecall(self, ...)
-        end))
-
-        local oldIndex
-        oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
-            if self == mouse and getgenv().Silent and not checkcaller() then
-                local target = getgenv().SilentTarget
-                if target and target.Parent then
-                    if key == "Hit" then
-                        return CFrame.new(target.Position)
-                    elseif key == "Target" then
-                        return target
-                    elseif key == "UnitRay" then
-                        local cam = workspace.CurrentCamera
-                        local from = cam.CFrame.Position
-                        return Ray.new(from, (target.Position - from).Unit)
-                    end
-                end
-            end
-            return oldIndex(self, key)
-        end))
-    end)
-    if not ok then
-        warn("[silent] hook install failed:", err)
-    end
-end
 
 ----------------------------------------------------------------
 -- Head hitbox expander (client side)
@@ -477,6 +336,7 @@ end
 local EspS = {
     Enabled = false,
     BoxColor = Color3.fromRGB(0, 255, 0),
+    BoxThickness = 0.03, -- studs; was 0.08. lower = thinner box lines (health bar is not affected)
 }
 
 local espRoot = Instance.new("Folder")
@@ -521,7 +381,7 @@ local function buildEsp(plr, char)
     local box = Instance.new("SelectionBox")
     box.Adornee = char
     box.Color3 = EspS.BoxColor
-    box.LineThickness = 0.08
+    box.LineThickness = EspS.BoxThickness
     box.SurfaceTransparency = 1
     box.Parent = folder
 
@@ -771,6 +631,1223 @@ local function setInfStamina(on)
 end
 
 ----------------------------------------------------------------
+-- Farm Box (Minimarket job): take the job once, grab boxes, go to the
+-- delivery spot (follows the beam), stand in the yellow circle, repeat.
+-- Only runs while the Farm toggle is on. Needs ReplicatedStorage.Remotes
+-- (Data + Event) from the Minimarket game; elsewhere the toggle refuses.
+-- Door / beam tracking is only active while the farm is on.
+----------------------------------------------------------------
+local Farm = {}
+do
+    local RS = game:GetService("ReplicatedStorage")
+    local PathfindingService = game:GetService("PathfindingService")
+
+    local BOX_NAME = "CajaTrabajo_blender"
+    local DELIVER_BASE = 15
+    local DELIVER_PER_BOX = 4
+    local MAX_FAILS = 5
+
+    -- ข้อความบนปุ่ม/พรอมต์ที่ต้องหา (ตัวพิมพ์เล็กใหญ่ไม่สำคัญ) ภาษาอื่นเพิ่มต่อท้ายได้
+    local TEXT = {
+        takeJob = { "Take the job", "รับงาน" },
+        grabBox = { "Grab a box", "หยิบกล่อง" },
+        removeJob = { "Remove job", "เลิกงาน" },
+    }
+
+    local function textMatches(text, keys)
+        local s = text:lower()
+        for _, k in ipairs(keys) do
+            if s:find(k:lower(), 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local cfg = {
+        enabled = false,    -- สวิตช์ฟาร์ม (ปิดไว้ตอนโหลด เปิดจากแท็บ Farm)
+        followBeam = true,  -- ตามปลาย beam (เส้นนำทาง) ไปยังเป้าหมาย
+        fly = true,         -- true = Fly to point (หลบสิ่งกีดขวาง noclip ทะลุประตู) / false = เดินจริงตามทาง
+        flySpeed = 20,      -- studs ต่อวินาที (ใช้เฉพาะโหมดบิน)
+        circleName = "",    -- ชื่อบางส่วนของวงสีเหลือง ว่าง = เดาจากแผ่นกลมบาง ๆ ใกล้ปลาย beam
+        circleRadius = 12,  -- ค้นหาวงในรัศมีนี้รอบปลาย beam (studs)
+    }
+
+    local alive = true
+    local remotes = nil
+    local conns = {}
+    local worldConns = {}
+    local beams = {}
+    local doorParts = {} -- [part] = { CanCollide เดิม, modifier }
+    local worldOn = false
+    local jobTaken = false
+    local currentJob = nil
+    local jobState = { instruction = nil, target = nil, boxes = nil, capacity = 1 }
+    local status = "หยุดอยู่"
+    local delivered = 0
+    local lastReason = ""
+    local promptCache = {}
+
+    local function setReason(r)
+        lastReason = r
+        print("[farm] " .. r)
+    end
+
+    local function active()
+        return alive and cfg.enabled
+    end
+
+    local function setStatus(s)
+        status = s
+    end
+
+    local function flat(a, b)
+        return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+    end
+
+    local function promptPos(p)
+        local par = p.Parent
+        if par and par:IsA("Attachment") then
+            return par.WorldPosition
+        end
+        if par and par:IsA("BasePart") then
+            return par.Position
+        end
+        local part = par and par:FindFirstAncestorWhichIsA("BasePart")
+        return part and part.Position or nil
+    end
+
+    ------------------------------------------------------------
+    -- Beam: เก็บ beam ทั้งหมดไว้ แล้วหาปลายทางที่ชี้จากตัวละคร
+    ------------------------------------------------------------
+    local function trackBeam(d)
+        if d:IsA("Beam") then
+            beams[d] = true
+        end
+    end
+
+    local function beamTarget()
+        local char = lp.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then
+            return nil
+        end
+        local best, bestDist
+        for b in pairs(beams) do
+            if not b:IsDescendantOf(workspace) then
+                beams[b] = nil
+            elseif b.Enabled and b.Attachment0 and b.Attachment1 then
+                local a0, a1 = b.Attachment0, b.Attachment1
+                local p0, p1 = a0.WorldPosition, a1.WorldPosition
+                local far
+                if a0:IsDescendantOf(char) then
+                    far = p1
+                elseif a1:IsDescendantOf(char) then
+                    far = p0
+                elseif (p0 - root.Position).Magnitude < 15 then
+                    far = p1
+                elseif (p1 - root.Position).Magnitude < 15 then
+                    far = p0
+                end
+                if far then
+                    local dist = (far - root.Position).Magnitude
+                    if dist > 3 and (not bestDist or dist < bestDist) then
+                        best, bestDist = far, dist
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    ------------------------------------------------------------
+    -- ประตู: ไม่นับเป็นสิ่งกีดขวาง (ปิดชน + ให้ pathfinding ผ่านได้)
+    -- ทำเฉพาะตอนฟาร์มเปิด และคืนค่าเดิมตอนปิด
+    ------------------------------------------------------------
+    local function isDoorPart(part)
+        if not part:IsA("BasePart") then
+            return false
+        end
+        local s = part.Size
+        if math.max(s.X, s.Y, s.Z) > 14 or s.Y < 2 then
+            return false -- กันไปโดนพื้นหรือผนังใหญ่
+        end
+        local node = part
+        while node and node ~= workspace do
+            local n = node.Name:lower():gsub("outdoor", ""):gsub("indoor", "")
+            if n:find("door", 1, true) or n:find("puerta", 1, true) then
+                return true
+            end
+            node = node.Parent
+        end
+        return false
+    end
+
+    local function registerDoor(part)
+        if doorParts[part] or not isDoorPart(part) then
+            return
+        end
+        local mod = Instance.new("PathfindingModifier")
+        mod.PassThrough = true
+        mod.Parent = part
+        doorParts[part] = { part.CanCollide, mod }
+        part.CanCollide = false
+    end
+
+    local function startWorld()
+        if worldOn then
+            return
+        end
+        worldOn = true
+        for _, d in ipairs(workspace:GetDescendants()) do
+            registerDoor(d)
+            trackBeam(d)
+        end
+        worldConns[#worldConns + 1] = workspace.DescendantAdded:Connect(function(d)
+            registerDoor(d)
+            trackBeam(d)
+        end)
+    end
+
+    local function stopWorld()
+        worldOn = false
+        for _, c in ipairs(worldConns) do
+            c:Disconnect()
+        end
+        worldConns = {}
+        for part, info in pairs(doorParts) do
+            if part.Parent then
+                part.CanCollide = info[1]
+            end
+            info[2]:Destroy()
+        end
+        doorParts = {}
+        beams = {}
+    end
+
+    ------------------------------------------------------------
+    -- Remotes ของเกม (ไม่รอ ไม่บล็อก: ถ้าแมพนี้ไม่มีก็คืน false)
+    ------------------------------------------------------------
+    local function hookRemotes()
+        if remotes then
+            return true
+        end
+        local r = RS:FindFirstChild("Remotes")
+        local data = r and r:FindFirstChild("Data")
+        local event = r and r:FindFirstChild("Event")
+        if not (data and event) then
+            return false
+        end
+        remotes = r
+        conns[#conns + 1] = data.OnClientEvent:Connect(function(kind, d)
+            if kind == "jobs" and type(d) == "table" then
+                currentJob = d.working
+            end
+        end)
+        conns[#conns + 1] = event.OnClientEvent:Connect(function(kind, d)
+            if kind == "job" and type(d) == "table" then
+                if d.instruction ~= jobState.instruction then
+                    print("[farm] instruction " .. tostring(d.instruction) .. " target " .. tostring(d.target))
+                end
+                jobState.instruction = d.instruction
+                jobState.target = d.target
+                if type(d.boxes) == "number" then
+                    jobState.boxes = d.boxes
+                end
+                if type(d.capacity) == "number" and d.capacity ~= jobState.capacity then
+                    jobState.capacity = d.capacity
+                    print("[farm] capacity " .. d.capacity)
+                end
+            end
+        end)
+        return true
+    end
+
+    local function hasBox()
+        local c = lp.Character
+        return c ~= nil and c:FindFirstChild(BOX_NAME) ~= nil
+    end
+
+    local function boxCount()
+        if jobState.boxes ~= nil then
+            return jobState.boxes
+        end
+        return hasBox() and 1 or 0
+    end
+
+    local function working()
+        if currentJob == "market" then
+            return true
+        end
+        local pg = lp:FindFirstChild("PlayerGui")
+        if not pg then
+            return false
+        end
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("TextButton") and d.Visible and textMatches(d.Text, TEXT.removeJob) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function findPrompt(keys)
+        local action = keys[1] -- ใช้ข้อความแรกเป็น key ของ cache
+        local cached = promptCache[action]
+        if cached and cached:IsDescendantOf(workspace) then
+            return cached
+        end
+        promptCache[action] = nil
+        local function scan(root)
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and textMatches(d.ActionText, keys) then
+                    return d
+                end
+            end
+            return nil
+        end
+        local root = workspace:FindFirstChild("Town")
+        root = root and root:FindFirstChild("Edificios")
+        root = root and root:FindFirstChild("Minimercado")
+        local found = (root and scan(root)) or scan(workspace)
+        if found then
+            promptCache[action] = found
+        end
+        return found
+    end
+
+    local function targetPos()
+        local t = jobState.target
+        if typeof(t) ~= "Instance" then
+            return nil
+        end
+        if t:IsA("BasePart") then
+            return t.Position
+        end
+        if t:IsA("Model") then
+            local ok, cf = pcall(function()
+                return t:GetPivot()
+            end)
+            if ok then
+                return cf.Position
+            end
+        end
+        local prompt = t:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if prompt then
+            return promptPos(prompt)
+        end
+        local part = t:FindFirstAncestorWhichIsA("BasePart") or t:FindFirstChildWhichIsA("BasePart", true)
+        return part and part.Position or nil
+    end
+
+    local function firePrompt(p, keepHold)
+        pcall(function()
+            p.RequiresLineOfSight = false
+            if not keepHold then
+                p.HoldDuration = 0
+            end
+        end)
+        if keepHold then
+            p:InputHoldBegin()
+            task.wait(p.HoldDuration + 0.3)
+            p:InputHoldEnd()
+        else
+            fireproximityprompt(p)
+        end
+    end
+
+    local function settleOnGround()
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum then
+            return
+        end
+        task.wait(0.1)
+        local t = os.clock()
+        while os.clock() - t < 1.5 and hum.FloorMaterial == Enum.Material.Air do
+            task.wait(0.05)
+        end
+    end
+
+    ------------------------------------------------------------
+    -- Movement: Fly to point (หลบสิ่งกีดขวาง) หรือเดินจริงตามทาง
+    ------------------------------------------------------------
+    local function obstacle(from, to)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.RespectCanCollide = true -- ประตูถูกปิดชนไว้แล้ว จึงไม่นับ
+        local ignore = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character then
+                ignore[#ignore + 1] = plr.Character
+            end
+        end
+        params.FilterDescendantsInstances = ignore
+        local hit = workspace:Spherecast(from, 1.5, to - from, params)
+        return hit and hit.Instance
+    end
+
+    local function findRoute(from, target)
+        local offsets = { Vector3.zero }
+        for _, r in ipairs({ 3, 5 }) do
+            for i = 0, 7 do
+                local a = i * math.pi / 4
+                offsets[#offsets + 1] = Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
+            end
+        end
+        for _, off in ipairs(offsets) do
+            local path = PathfindingService:CreatePath({ AgentRadius = 1.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4 })
+            local ok = pcall(function()
+                path:ComputeAsync(from, target + off)
+            end)
+            if ok and path.Status == Enum.PathStatus.Success then
+                return path:GetWaypoints()
+            end
+            if not active() then
+                break
+            end
+        end
+        return nil
+    end
+
+    local function glide(root, dest, deadline, speed)
+        while active() and root.Parent and os.clock() < deadline do
+            local dt = RunService.Heartbeat:Wait()
+            local delta = dest - root.Position
+            if delta.Magnitude <= 1 then
+                return true
+            end
+            root.CFrame = root.CFrame + delta.Unit * math.min(delta.Magnitude, (speed or cfg.flySpeed) * dt)
+            root.AssemblyLinearVelocity = Vector3.zero
+        end
+        return false
+    end
+
+    local function flyTo(target, stop, timeout, speed)
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root and target) then
+            return false
+        end
+        if flat(root.Position, target) <= stop and math.abs(root.Position.Y - target.Y) < 6 then
+            return true
+        end
+
+        local start = root.Position
+        local height = hum.RigType == Enum.HumanoidRigType.R6 and 3 or hum.HipHeight + root.Size.Y / 2
+        local points
+
+        local back = Vector3.new(start.X - target.X, 0, start.Z - target.Z)
+        if back.Magnitude > stop then
+            back = back.Unit * stop * 0.8
+        end
+        local direct = Vector3.new(target.X + back.X, start.Y, target.Z + back.Z)
+        local blocker = obstacle(start, direct)
+
+        if not blocker and math.abs(target.Y - start.Y) < 6 then
+            points = { direct }
+        else
+            local route = findRoute(start, target)
+            if not route then
+                -- หาทางเดินไม่ได้ -> บินลอยข้ามเหนือสิ่งกีดขวาง (noclip อยู่แล้ว)
+                print("[farm] no route (" .. (blocker and blocker:GetFullName() or "height") .. "), flying over")
+                local top = math.max(start.Y, target.Y) + 30
+                points = {
+                    Vector3.new(start.X, top, start.Z),
+                    Vector3.new(direct.X, top, direct.Z),
+                    Vector3.new(direct.X, target.Y, direct.Z),
+                }
+            else
+                points = {}
+                for i = 2, #route do
+                    points[#points + 1] = route[i].Position + Vector3.new(0, height, 0)
+                end
+                local last = points[#points]
+                if last then
+                    local final = Vector3.new(direct.X, last.Y, direct.Z)
+                    if not obstacle(last, final) then
+                        points[#points + 1] = final
+                    end
+                end
+            end
+        end
+
+        local saved = {}
+        local noclip = RunService.Stepped:Connect(function()
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then
+                    saved[part] = true
+                    part.CanCollide = false
+                end
+            end
+        end)
+
+        local deadline = os.clock() + timeout
+        for _, point in ipairs(points) do
+            if not glide(root, point, deadline, speed) then
+                break
+            end
+        end
+
+        noclip:Disconnect()
+        for part in pairs(saved) do
+            part.CanCollide = true
+        end
+        if not root.Parent then
+            return false
+        end
+        root.AssemblyLinearVelocity = Vector3.zero
+        return flat(root.Position, target) <= stop + 5
+    end
+
+    -- เดินไปจุดเดียวด้วย Humanoid:MoveTo (ไม่แตะ CFrame ไม่ noclip) ติดแล้วลองกระโดด
+    local function stepTo(hum, root, pos, reach, limit, deadline, abort)
+        hum:MoveTo(pos)
+        local started = os.clock()
+        local lastPos = root.Position
+        local lastMove = started
+        while active() and root.Parent and hum.Health > 0 and os.clock() < deadline do
+            if flat(root.Position, pos) <= reach then
+                return true
+            end
+            if abort and abort() then
+                return false
+            end
+            local now = os.clock()
+            if (root.Position - lastPos).Magnitude > 0.5 then
+                lastPos = root.Position
+                lastMove = now
+            elseif now - lastMove > 0.8 then
+                hum.Jump = true
+                lastMove = now
+            end
+            if now - started > limit then
+                return false
+            end
+            task.wait(0.1)
+        end
+        return false
+    end
+
+    -- เดินจริงตาม waypoint ของ Pathfinding ความเร็วเดินปกติของเกม
+    local function walkTo(target, stop, timeout, watch)
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root and target) then
+            return false
+        end
+        if flat(root.Position, target) <= stop and math.abs(root.Position.Y - target.Y) < 6 then
+            return true
+        end
+
+        local deadline = os.clock() + timeout
+        local reach = math.max(stop, 1.5)
+        -- ปลาย beam ขยับเกิน 2 studs ระหว่างเดิน -> หยุด ให้ผู้เรียกคำนวณทางใหม่
+        local watchBase = watch and watch()
+        local function moved()
+            if not watch or not watchBase then
+                return false
+            end
+            local cur = watch()
+            return cur ~= nil and (cur - watchBase).Magnitude > 2
+        end
+        for _ = 1, 3 do
+            if not (active() and root.Parent and os.clock() < deadline) or moved() then
+                break
+            end
+            local route = findRoute(root.Position, target)
+            local ok = true
+            if route then
+                for i = 2, #route do
+                    local wp = route[i]
+                    if wp.Action == Enum.PathWaypointAction.Jump then
+                        hum.Jump = true
+                    end
+                    if not stepTo(hum, root, wp.Position, 3, 5, deadline, moved) then
+                        ok = false
+                        break
+                    end
+                end
+            else
+                print("[farm] no walk route, heading straight")
+            end
+            if ok and stepTo(hum, root, target, reach, 5, deadline, moved) then
+                break
+            end
+            if not route or moved() then
+                break
+            end
+        end
+        return root.Parent ~= nil and flat(root.Position, target) <= stop + 5
+    end
+
+    -- ค่าเริ่มต้น: บินไปจุดหมาย (Fly to point) / ปิด cfg.fly = เดินจริงตามทาง
+    local function travel(target, stop, timeout, watch)
+        if cfg.fly then
+            return flyTo(target, stop, timeout)
+        end
+        return walkTo(target, stop, timeout, watch)
+    end
+
+    ------------------------------------------------------------
+    -- Take job / grab box
+    ------------------------------------------------------------
+    -- พรอมต์ที่ใกล้ตำแหน่งที่กำหนดที่สุด ใช้เป็นตัวสำรองตอนข้อความไม่ตรงกับที่รู้จัก
+    local function nearestPrompt(pos, radius)
+        local best, bestDist
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local pp = promptPos(d)
+                if pp then
+                    local dist = (pp - pos).Magnitude
+                    if dist <= radius and (not bestDist or dist < bestDist) then
+                        best, bestDist = d, dist
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local function promptOrBeam(keys)
+        local p = findPrompt(keys)
+        if p then
+            return p
+        end
+        if cfg.followBeam then
+            -- เดินตามปลาย beam เป็นช่วง ๆ (ช่วงละไม่เกิน 30 วิ) แล้วเช็คว่าปุ่มโหลดขึ้นมาหรือยัง
+            local deadline = os.clock() + 180
+            while active() and os.clock() < deadline do
+                local b = beamTarget()
+                if not b then
+                    break
+                end
+                print("[farm] prompt not found, following beam to " .. tostring(b))
+                local reached = travel(b, 3, 30, beamTarget)
+                settleOnGround()
+                p = findPrompt(keys)
+                if not p and reached then
+                    -- ข้อความไม่ตรงกับที่รู้จัก ลองใช้พรอมต์ที่อยู่ใกล้ปลาย beam แทน
+                    p = nearestPrompt(b, 6)
+                    if p then
+                        print("[farm] prompt text not matched, using prompt near beam end: '" .. p.ActionText .. "' at " .. p:GetFullName())
+                    end
+                end
+                if p or reached then
+                    break
+                end
+            end
+        end
+        return p
+    end
+
+    local function takeJob()
+        if working() or hasBox() then
+            return true -- ทำงานอยู่แล้ว ไม่ต้องไปจุดรับงาน
+        end
+        setStatus("กำลังไปรับงาน")
+        local p = promptOrBeam(TEXT.takeJob)
+        if not p then
+            setReason("ไม่เจอปุ่ม Take the job ในแมพ (อาจอยู่ไกลจนแมพยังไม่โหลด หรือชื่อปุ่มไม่ตรง)")
+            return false
+        end
+        local pos = promptPos(p)
+        if pos then
+            local arrived = travel(pos, 2, 120)
+            print("[farm] hire spot arrived=" .. tostring(arrived))
+        end
+        settleOnGround()
+        for _ = 1, 4 do
+            if not active() then
+                return false
+            end
+            firePrompt(p, true)
+            local t = os.clock()
+            while os.clock() - t < 1.5 and not working() do
+                task.wait(0.1)
+            end
+            if working() then
+                print("[farm] job taken")
+                return true
+            end
+        end
+        setReason("กดรับงานไม่ติด (ยืนห่างปุ่ม หรือเซิร์ฟเวอร์ไม่รับ)")
+        return false
+    end
+
+    local function grab()
+        setStatus("กำลังหยิบกล่อง")
+        local p = promptOrBeam(TEXT.grabBox)
+        if not p then
+            setReason("ไม่เจอปุ่ม Grab a box ในแมพ")
+            return false
+        end
+        travel(promptPos(p), 3, 90)
+        settleOnGround()
+        local misses = 0
+        while active() and misses < 4 do
+            if boxCount() >= (jobState.capacity or 1) then
+                break
+            end
+            -- ยังอยู่ไกลปุ่มก็เข้าไปใกล้ก่อนกด
+            local char = lp.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local ppos = promptPos(p)
+            if root and ppos and flat(root.Position, ppos) > 6 then
+                travel(ppos, 3, 30)
+                settleOnGround()
+            end
+            local before = boxCount()
+            -- กดรับกล่อง: ครั้งแรกกดค้างจริง ถ้าไม่ติดสลับไปใช้ fireproximityprompt
+            firePrompt(p, misses % 2 == 0)
+            local t = os.clock()
+            while os.clock() - t < 1.2 and boxCount() <= before do
+                task.wait(0.1)
+            end
+            if boxCount() > before then
+                misses = 0
+            else
+                misses = misses + 1
+            end
+        end
+        print("[farm] carrying " .. boxCount() .. "/" .. (jobState.capacity or 1))
+        return boxCount() > 0 or hasBox()
+    end
+
+    ------------------------------------------------------------
+    -- Deliver: ตาม beam ไปจุดส่ง แล้วเดินเข้าไปยืนกลางวงสีเหลือง (ไม่วาร์ป)
+    ------------------------------------------------------------
+    -- ปลายทางของ beam (หรือตำแหน่ง target ของงาน ถ้าไม่ได้ตาม beam)
+    local function currentSpot()
+        return (cfg.followBeam and beamTarget()) or targetPos()
+    end
+
+    local function isYellow(c)
+        local h, s, v = c:ToHSV()
+        return h >= 0.11 and h <= 0.2 and s > 0.5 and v > 0.6
+    end
+
+    -- แผ่นกลมบาง ๆ (วง): หนาไม่เกิน 1.5 สองด้านที่กว้างเกือบเท่ากัน กว้าง 2-16 studs
+    local function isDisc(part)
+        local s = part.Size
+        local dims = { s.X, s.Y, s.Z }
+        table.sort(dims)
+        return dims[1] <= 1.5 and dims[3] >= 2 and dims[3] <= 16 and dims[3] - dims[2] <= dims[3] * 0.15
+    end
+
+    -- คืนค่า (วง, ระดับความมั่นใจ): 1 = ชื่อตรง cfg.circleName, 2 = แผ่นกลมสีเหลือง, 3 = แผ่นกลมสีอื่นใกล้ปลาย beam (เดา)
+    local function findCircle(near)
+        local needle = cfg.circleName ~= "" and cfg.circleName:lower() or nil
+        local candidates = {}
+        local target = jobState.target
+        if typeof(target) == "Instance" then
+            if target:IsA("BasePart") then
+                candidates[#candidates + 1] = target
+            end
+            for _, d in ipairs(target:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    candidates[#candidates + 1] = d
+                end
+            end
+        end
+        local params = OverlapParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local ignore = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character then
+                ignore[#ignore + 1] = plr.Character
+            end
+        end
+        params.FilterDescendantsInstances = ignore
+        for _, part in ipairs(workspace:GetPartBoundsInRadius(near, cfg.circleRadius, params)) do
+            candidates[#candidates + 1] = part
+        end
+
+        local best, bestRank, bestDist
+        for _, part in ipairs(candidates) do
+            local d = flat(part.Position, near)
+            local rank
+            if needle and (part.Name:lower():find(needle, 1, true)
+                or (part.Parent and part.Parent.Name:lower():find(needle, 1, true))) then
+                rank = 1
+            elseif isDisc(part) and isYellow(part.Color) then
+                rank = 2
+            elseif isDisc(part) and part.Transparency < 0.95 and d <= 6 then
+                rank = 3
+            end
+            if rank and (not best or rank < bestRank or (rank == bestRank and d < bestDist)) then
+                best, bestRank, bestDist = part, rank, d
+            end
+        end
+        return best, bestRank
+    end
+
+    -- เดินเข้าไปยืนตรงจุดเป้าหมายแบบละเอียด ขยับไม่ได้เกิน 1 วิ = ชนของ ยอมแค่นั้น
+    local function centerOn(pos, timeout)
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) then
+            return false
+        end
+        local deadline = os.clock() + timeout
+        local lastPos = root.Position
+        local lastMove = os.clock()
+        while active() and root.Parent and hum.Health > 0 and os.clock() < deadline do
+            if flat(root.Position, pos) <= 0.8 then
+                hum:MoveTo(root.Position) -- หยุดเดิน
+                return true
+            end
+            hum:MoveTo(pos)
+            local now = os.clock()
+            if (root.Position - lastPos).Magnitude > 0.1 then
+                lastPos = root.Position
+                lastMove = now
+            elseif now - lastMove > 1 then
+                break
+            end
+            task.wait(0.05)
+        end
+        return root.Parent ~= nil and flat(root.Position, pos) <= 1.5
+    end
+
+    local function deliver()
+        setStatus("กำลังส่งกล่อง")
+        local t = os.clock()
+        while active() and not (jobState.instruction == "job_do_shelf" or jobState.instruction == "job_do_shelf_many") and os.clock() - t < 3 do
+            task.wait(0.1)
+        end
+        local limit = DELIVER_BASE + DELIVER_PER_BOX
+        local lastProgress = os.clock()
+        local lastCount = boxCount()
+        local lastSpot = nil
+        local goal = nil -- จุดที่ต้องไปยืนจริง: กึ่งกลางวงสีเหลือง (ถ้าเจอ) ไม่งั้นปลาย beam
+        while active() and (boxCount() > 0 or hasBox()) and os.clock() - lastProgress < limit do
+            local spot = currentSpot()
+            local char = lp.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if spot and root then
+                local changed = not lastSpot or (spot - lastSpot).Magnitude > 1
+                if changed then
+                    lastSpot = spot
+                    goal = spot
+                    lastProgress = os.clock()
+                    print("[farm] target " .. tostring(jobState.target) .. " at " .. tostring(spot))
+                end
+                if changed or flat(root.Position, goal) > 2.5 then
+                    -- 1) ตาม beam ไปใกล้ปลายทางก่อน
+                    local reached = travel(spot, 3, 60, currentSpot)
+                    settleOnGround()
+                    -- 2) ถึงใกล้แล้ว เดินเข้าไปยืนกึ่งกลางวงสีเหลือง
+                    if reached then
+                        local circle, rank = findCircle(spot)
+                        if circle then
+                            goal = circle.Position
+                            setStatus("กำลังส่งกล่อง (ยืนในวง: " .. circle.Name .. (rank == 3 and " เดา" or "") .. ")")
+                            if changed then
+                                print("[farm] circle rank " .. rank .. " " .. circle:GetFullName() .. " color " .. tostring(circle.Color) .. " at " .. tostring(goal))
+                            end
+                        else
+                            setStatus("กำลังส่งกล่อง (ไม่เจอวงสีเหลือง ยืนที่ปลาย beam)")
+                            if changed then
+                                print("[farm] no circle near beam end, centering on beam end")
+                            end
+                        end
+                        centerOn(goal, 6)
+                        if changed then
+                            -- เริ่มนับเวลารอวางกล่องใหม่ตอนถึงจุด
+                            lastProgress = os.clock()
+                        end
+                    end
+                end
+            end
+            if boxCount() < lastCount then
+                lastCount = boxCount()
+                lastProgress = os.clock()
+                print("[farm] placed, left " .. lastCount)
+            end
+            task.wait(0.2)
+        end
+        if not lastSpot then
+            setReason("ไม่ได้ตำแหน่งเป้าหมายส่งกล่อง instruction=" .. tostring(jobState.instruction))
+        end
+        return boxCount() == 0 and not hasBox()
+    end
+
+    ------------------------------------------------------------
+    -- Ring tap (ร้านกาแฟ): กดวงอัตโนมัติตอนวงเปลี่ยนเป็นสีทอง
+    -- (ย้ายมาจากสคริปต์ Ring Tap v3, root: PlayerGui.CafeAro)
+    -- ทำงานเมื่อเปิดสวิตช์ออโต้กดวงเท่านั้น (ไม่ผูกกับฟาร์มใด ๆ)
+    ------------------------------------------------------------
+    local ring = { userOn = false, anchorShown = false, taps = 0, status = "ปิดอยู่" }
+
+    local function ringWanted()
+        return ring.userOn
+    end
+
+    do
+        local GuiService = game:GetService("GuiService")
+        local okVim, VIM = pcall(function()
+            return game:GetService("VirtualInputManager")
+        end)
+
+        local RING = {
+            GUI = "CafeAro",                      -- ScreenGui ที่เก็บมินิเกม
+            ANCHORS = { "พอแล้ว", "แตะหน้าจอ" },  -- ข้อความที่โผล่มาพร้อมวง
+            GOLD = Color3.fromRGB(255, 200, 40),
+            TOL = 70,                             -- ระยะสี (0-441)
+            COOLDOWN = 0.5,
+        }
+
+        local rings = {}
+        local lastTap = 0
+
+        local function shown(o)
+            if not o or not o:IsDescendantOf(game) then
+                return false
+            end
+            while o and o ~= game do
+                if o:IsA("GuiObject") and not o.Visible then
+                    return false
+                end
+                if o:IsA("ScreenGui") and not o.Enabled then
+                    return false
+                end
+                o = o.Parent
+            end
+            return true
+        end
+
+        local function matches(t)
+            for _, a in ipairs(RING.ANCHORS) do
+                if t:find(a, 1, true) then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local function isGold(c)
+            local g = RING.GOLD
+            local dr, dg, db = (c.R - g.R) * 255, (c.G - g.G) * 255, (c.B - g.B) * 255
+            return math.sqrt(dr * dr + dg * dg + db * db) <= RING.TOL
+        end
+
+        local function colorOf(s)
+            local v = s.obj[s.prop]
+            if typeof(v) == "ColorSequence" then
+                return v.Keypoints[1].Value
+            end
+            return v
+        end
+
+        local function sourcesOf(root)
+            local list, all = {}, root:GetDescendants()
+            table.insert(all, root)
+            for _, d in ipairs(all) do
+                local prop
+                if d:IsA("UIStroke") or d:IsA("UIGradient") then
+                    prop = "Color"
+                elseif d:IsA("ImageLabel") or d:IsA("ImageButton") then
+                    prop = "ImageColor3"
+                elseif d:IsA("GuiObject") and d.BackgroundTransparency < 0.95 then
+                    prop = "BackgroundColor3"
+                end
+                if prop then
+                    list[#list + 1] = { obj = d, prop = prop }
+                end
+            end
+            return list
+        end
+
+        local function pickRoot(anchor)
+            local o = anchor.Parent
+            while o and o ~= lp.PlayerGui do
+                if o:IsA("ScreenGui") then
+                    return o
+                end
+                if #sourcesOf(o) >= 2 then
+                    return o
+                end
+                o = o.Parent
+            end
+        end
+
+        local function pickTarget(root, anchor)
+            local a = anchor and anchor:IsA("GuiObject") and anchor or nil
+            local b = a and (a:IsA("GuiButton") and a or a:FindFirstAncestorWhichIsA("GuiButton"))
+            if b then
+                return b
+            end
+            local ac = a and (a.AbsolutePosition + a.AbsoluteSize / 2)
+            local best, bestA
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("GuiObject") and shown(d) then
+                    local s = d.AbsoluteSize
+                    if s.X >= 80 and s.X <= 500 and math.abs(s.X - s.Y) <= s.X * 0.12 then
+                        local near = (not ac) or ((d.AbsolutePosition + s / 2) - ac).Magnitude < 260
+                        if near and (not bestA or s.X * s.Y > bestA) then
+                            best, bestA = d, s.X * s.Y
+                        end
+                    end
+                end
+            end
+            return best or a or root
+        end
+
+        local function sync(rg)
+            local map, list = {}, {}
+            for _, e in ipairs(sourcesOf(rg.root)) do
+                local s = rg.map[e.obj]
+                if not s then
+                    s = { obj = e.obj, prop = e.prop }
+                    s.was = isGold(colorOf(s))
+                end
+                map[e.obj] = s
+                list[#list + 1] = s
+            end
+            rg.map, rg.src = map, list
+        end
+
+        local function tap(obj)
+            local p = obj.AbsolutePosition + obj.AbsoluteSize / 2
+            local sg = obj:FindFirstAncestorWhichIsA("ScreenGui")
+            if not (sg and sg.IgnoreGuiInset) then
+                p = p + GuiService:GetGuiInset()
+            end
+            task.spawn(function()
+                local function touch()
+                    VIM:SendTouchEvent(9, 0, p.X, p.Y)
+                    task.wait(0.03)
+                    VIM:SendTouchEvent(9, 2, p.X, p.Y)
+                end
+                local function mouseClick()
+                    VIM:SendMouseButtonEvent(p.X, p.Y, 0, true, game, 0)
+                    task.wait(0.03)
+                    VIM:SendMouseButtonEvent(p.X, p.Y, 0, false, game, 0)
+                end
+                local mobile = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+                local a, b = mobile and touch or mouseClick, mobile and mouseClick or touch
+                if not pcall(a) and not pcall(b) and getconnections and obj:IsA("GuiButton") then
+                    for _, ev in ipairs({ obj.Activated, obj.MouseButton1Click }) do
+                        for _, c in ipairs(getconnections(ev)) do
+                            pcall(function()
+                                c:Fire()
+                            end)
+                        end
+                    end
+                end
+            end)
+        end
+
+        -- ชิ้นที่เปลี่ยนเป็นสีทอง = วง กดตรงกลางมัน
+        local function aim(go, rg)
+            local s = go.AbsoluteSize
+            if s.X >= 30 and s.X <= 600 and s.Y >= 30 and s.Y <= 600 then
+                return go
+            end
+            return pickTarget(rg.root, rg.anchor)
+        end
+
+        -- ลูปหาราก (ช้า): เฝ้า CafeAro + ข้อความที่โผล่พร้อมวง
+        task.spawn(function()
+            while alive do
+                task.wait(0.2)
+                if ringWanted() then
+                    local pg = lp:FindFirstChild("PlayerGui")
+                    if pg then
+                        local found = {}
+                        local seen = false
+                        local cg = pg:FindFirstChild(RING.GUI)
+                        if cg then
+                            found[cg] = cg
+                        end
+                        for _, d in ipairs(pg:GetDescendants()) do
+                            if (d:IsA("TextLabel") or d:IsA("TextButton")) and matches(d.Text) and shown(d) then
+                                seen = true
+                                local r = pickRoot(d)
+                                if r and not found[r] then
+                                    found[r] = d
+                                end
+                            end
+                        end
+                        ring.anchorShown = seen
+                        for r in pairs(rings) do
+                            if not found[r] then
+                                rings[r] = nil
+                            end
+                        end
+                        local count = 0
+                        for r, anchor in pairs(found) do
+                            local rg = rings[r]
+                            if not rg then
+                                rg = { root = r, anchor = anchor, map = {}, src = {} }
+                                rings[r] = rg
+                            end
+                            sync(rg)
+                            count = count + 1
+                        end
+                        ring.status = count > 0 and ("เฝ้าวงอยู่ | กด " .. ring.taps) or ("รอวง... (กด " .. ring.taps .. ")")
+                    end
+                else
+                    ring.anchorShown = false
+                    if next(rings) ~= nil then
+                        rings = {}
+                    end
+                    ring.status = "ปิดอยู่"
+                end
+            end
+        end)
+
+        -- ตัวจับ (ทุกเฟรม): สีของชิ้นไหนเพิ่งกลายเป็นทอง = กด
+        conns[#conns + 1] = RunService.Heartbeat:Connect(function()
+            if not ringWanted() then
+                return
+            end
+            local now = os.clock()
+            for _, rg in pairs(rings) do
+                if shown(rg.root) then
+                    for _, s in ipairs(rg.src) do
+                        local o = s.obj
+                        if o.Parent then
+                            local on = true
+                            if o:IsA("UIStroke") or o:IsA("UIGradient") then
+                                on = o.Enabled
+                            end
+                            local g = on and isGold(colorOf(s)) or false
+                            if g and not s.was and now - lastTap >= RING.COOLDOWN then
+                                local go = o:IsA("GuiObject") and o or o.Parent
+                                if go and go:IsA("GuiObject") and shown(go) then
+                                    lastTap, ring.taps = now, ring.taps + 1
+                                    tap(aim(go, rg))
+                                    ring.status = "กดแล้ว " .. ring.taps .. " ครั้ง"
+                                end
+                            end
+                            s.was = g
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    ------------------------------------------------------------
+    -- Public API for the Farm tab
+    ------------------------------------------------------------
+    Farm.cfg = cfg
+
+    function Farm.alive()
+        return alive
+    end
+
+    -- คืน true ถ้าเปิด/ปิดสำเร็จ, false ถ้าแมพนี้ไม่มี Remotes ของงานมินิมาร์ท
+    function Farm.setEnabled(on)
+        if on then
+            if not hookRemotes() then
+                return false
+            end
+            startWorld()
+            cfg.enabled = true
+            setStatus("เริ่มทำงาน")
+        else
+            cfg.enabled = false
+            setStatus("หยุดอยู่")
+            stopWorld()
+        end
+        return true
+    end
+
+    -- สวิตช์กดวงแยกต่างหาก (ใช้ได้โดยไม่ต้องเปิดฟาร์ม)
+    function Farm.setRing(on)
+        ring.userOn = on
+    end
+
+    function Farm.statusText()
+        local text = status .. " | ส่งแล้ว " .. delivered .. " รอบ"
+        if lastReason ~= "" then
+            text = text .. "\nเหตุผลล่าสุด: " .. lastReason
+        end
+        if ringWanted() then
+            text = text .. "\nกดวง: " .. ring.status
+        end
+        return text
+    end
+
+    getgenv().BoxFarmCleanup = function()
+        alive = false
+        cfg.enabled = false
+        ring.userOn = false
+        for _, c in ipairs(conns) do
+            c:Disconnect()
+        end
+        conns = {}
+        stopWorld()
+    end
+
+    -- ลูปหลัก (error ในรอบไหนจะถูกจับ แสดงในสถานะ/console แล้วลูปทำงานต่อ)
+    task.spawn(function()
+        local fails = 0
+        while alive do
+            local okc, errc = pcall(function()
+                if not cfg.enabled or not remotes then
+                    fails = 0
+                    task.wait(0.3)
+                    return
+                end
+
+                -- รับงานครั้งเดียว ทำงานอยู่แล้วไม่ต้องไปจุดรับงาน เคยรับแล้วก็ฟาร์มต่อเลยไม่ไปซ้ำ
+                if not jobTaken then
+                    if working() or hasBox() or boxCount() > 0 or jobState.instruction ~= nil then
+                        jobTaken = true
+                    elseif grab() or takeJob() then
+                        -- ลองหยิบกล่องก่อน ถ้าหยิบได้แปลว่าทำงานอยู่แล้ว หยิบไม่ได้ค่อยไปรับงาน
+                        jobTaken = true
+                    end
+                end
+                local carrying = boxCount() > 0 or hasBox()
+                if active() and (not carrying or boxCount() < (jobState.capacity or 1)) then
+                    grab()
+                end
+                local ok = active() and (boxCount() > 0 or hasBox())
+                if ok then
+                    ok = deliver()
+                end
+                if not active() then
+                    fails = 0 -- ถูกสั่งปิดกลางรอบ ไม่นับว่าล้มเหลว
+                elseif ok then
+                    delivered = delivered + 1
+                    fails = 0
+                    lastReason = ""
+                    print("[farm] delivered batch " .. delivered)
+                else
+                    fails = fails + 1
+                    print("[farm] fail " .. fails .. "/" .. MAX_FAILS .. " boxes=" .. boxCount() .. " working=" .. tostring(working()))
+                    if fails >= MAX_FAILS then
+                        fails = 0
+                        jobTaken = false -- พลาดซ้ำ ๆ ให้เช็คสถานะงานใหม่
+                        jobState.instruction = nil
+                        jobState.target = nil
+                        setStatus("พลาดหลายครั้ง รีเซ็ตแล้วลองใหม่")
+                        print("[farm] reset after repeated failures, retrying")
+                        task.wait(5)
+                    end
+                end
+                task.wait(0.3)
+            end)
+            if not okc then
+                setStatus("ERROR: " .. tostring(errc))
+                warn("[farm] ERROR: " .. tostring(errc))
+                task.wait(2)
+            end
+        end
+    end)
+
+    pcall(hookRemotes) -- ถ้าแมพนี้มี Remotes อยู่แล้วก็เกาะไว้เลย ไม่รอ ไม่บล็อก
+end
+
+----------------------------------------------------------------
 -- Window (your config)
 ----------------------------------------------------------------
 local Window = WindUI:CreateWindow({
@@ -825,33 +1902,6 @@ lockToggle = Tab:Toggle({
     Value = false,
     Callback = function(state)
         getgenv().Lock = state
-    end,
-})
-
-local silentToggle
-silentToggle = Tab:Toggle({
-    Title = "Silent Aim",
-    Desc = "shots follow the target, camera does not turn",
-    Value = false,
-    Callback = function(state)
-        if state and not silentReady() then
-            warn("[silent] this executor lacks hookmetamethod / newcclosure / getnamecallmethod / checkcaller")
-            pcall(function()
-                WindUI:Notify({
-                    Title = "Silent Aim",
-                    Content = "Executor does not support the required functions.",
-                    Duration = 5,
-                })
-            end)
-            pcall(function()
-                silentToggle:Set(false)
-            end)
-            return
-        end
-        getgenv().Silent = state
-        if not state then
-            getgenv().SilentTarget = nil
-        end
     end,
 })
 
@@ -1033,6 +2083,79 @@ MiscTab:Button({
             local n = gcStamina(false)
             print("[stamina] gc table hits:", n)
         end
+    end,
+})
+
+----------------------------------------------------------------
+-- Farm tab
+----------------------------------------------------------------
+local FarmTab = Window:Tab({
+    Title = "Farm",
+    Icon = "package",
+})
+
+local farmToggle
+farmToggle = FarmTab:Toggle({
+    Title = "เปิด/ปิด ฟาร์มงาน",
+    Desc = "ฟาร์มส่งกล่องมินิมาร์ทวนไปเรื่อย ๆ",
+    Value = false,
+    Callback = function(state)
+        local ok = Farm.setEnabled(state)
+        if state and not ok then
+            warn("[farm] ReplicatedStorage.Remotes (Data / Event) not found, this game has no Minimarket job")
+            pcall(function()
+                WindUI:Notify({
+                    Title = "ฟาร์มกล่อง",
+                    Content = "แมพนี้ไม่มี Remotes ของงานมินิมาร์ท",
+                    Duration = 5,
+                })
+            end)
+            pcall(function()
+                farmToggle:Set(false)
+            end)
+        end
+    end,
+})
+
+local farmInfo = FarmTab:Paragraph({
+    Title = "สถานะ",
+    Desc = "หยุดอยู่",
+})
+
+task.spawn(function()
+    while Farm.alive() do
+        pcall(function()
+            farmInfo:SetDesc(Farm.statusText())
+        end)
+        task.wait(0.5)
+    end
+end)
+
+FarmTab:Toggle({
+    Title = "โหมดบิน (Fly to point)",
+    Desc = "เปิด = บินไปจุดหมาย หลบสิ่งกีดขวาง noclip ทะลุประตู / ปิด = เดินจริงตามทาง",
+    Value = true,
+    Callback = function(state)
+        Farm.cfg.fly = state
+    end,
+})
+
+FarmTab:Toggle({
+    Title = "ออโต้กดวง (ร้านกาแฟ)",
+    Desc = "กดวงตอนเปลี่ยนเป็นสีทองให้อัตโนมัติ (ร้านกาแฟ) ทำงานแยกจากฟาร์ม ไม่ต้องเปิดฟาร์ม",
+    Value = false,
+    Callback = function(state)
+        Farm.setRing(state)
+    end,
+})
+
+FarmTab:Slider({
+    Title = "ความเร็วบิน (studs/s)",
+    Desc = "ใช้เฉพาะโหมดบิน ถ้าโดนดึงกลับให้ลดลง",
+    Value = { Min = 10, Max = 80, Default = 20 },
+    Step = 1,
+    Callback = function(value)
+        Farm.cfg.flySpeed = value
     end,
 })
 
