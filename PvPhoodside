@@ -1878,7 +1878,7 @@ local Window = WindUI:CreateWindow({
 
     -- remove this whole block if you don't want the key system
     KeySystem = {
-        Key = { "ABANG-HUM-49" },
+        Key = { "ABANG-MTPQWM-HUKNOFX##" },
         Note = "I LOVE YOU",
         URL = "tiktokABANGHUB",
         SaveKey = false, -- set to true to remember the key after the first time
